@@ -1,0 +1,318 @@
+# Approved Deployment GitHub Actions workflow for Step 13-J3 (applied to deploy-data-explorer-v4; NOT yet committed/pushed)
+# Destination: deploy-data-explorer-v4/.github/workflows/deploy-pages.yml
+# Companion validator destination: deploy-data-explorer-v4/scripts/validate-deploy-artifact.mjs
+# Trigger policy: Manual workflow_dispatch ONLY on refs/heads/main (zero automatic push/PR/schedule triggers)
+# Independent commit approval variable: vars.APPROVED_DEPLOY_COMMIT_SHA (user-controlled repository variable)
+# J3-C01 refinement (RV-J3PRER2-V-01): Enforces fail-closed Vitest JSON schema, exact 16 unique test files, non-null assertionResults arrays, exact 297 unique passed assertions, summary-vs-detail consistency, and 0 failed/skipped/pending/todo/abnormal via RUNNER_TEMP report (never written into repository or dist/)
+
+name: Deploy Data Explorer V4.0 to GitHub Pages (Manual)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Validate and Build V4.0 for GitHub Pages
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - name: Enforce main branch and independently approved commit SHA gate
+        env:
+          APPROVED_DEPLOY_COMMIT_SHA: ${{ vars.APPROVED_DEPLOY_COMMIT_SHA }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "ERROR: Deployment build is restricted to refs/heads/main."
+            exit 1
+          fi
+          if [ -z "${APPROVED_DEPLOY_COMMIT_SHA:-}" ]; then
+            echo "ERROR: Repository variable APPROVED_DEPLOY_COMMIT_SHA is missing."
+            exit 1
+          fi
+          if ! echo "${APPROVED_DEPLOY_COMMIT_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: APPROVED_DEPLOY_COMMIT_SHA does not match 40-hex lowercase commit SHA format."
+            exit 1
+          fi
+          if [ "${GITHUB_SHA}" != "${APPROVED_DEPLOY_COMMIT_SHA}" ]; then
+            echo "ERROR: GITHUB_SHA does not match independently approved deployment commit SHA."
+            exit 1
+          fi
+          echo "OK: Commit SHA matches independently approved APPROVED_DEPLOY_COMMIT_SHA."
+
+      - name: Checkout approved main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js matching approved toolchain
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.1'
+          cache: 'npm'
+
+      - name: Enforce approved Node.js, npm versions, and lockfile integrity
+        run: |
+          set -euo pipefail
+          ACTUAL_NODE="$(node -v)"
+          ACTUAL_NPM="$(npm -v)"
+          echo "Commit SHA: ${GITHUB_SHA}"
+          echo "Node version: ${ACTUAL_NODE}"
+          echo "npm version: ${ACTUAL_NPM}"
+          if [ "${ACTUAL_NODE}" != "v26.13.1" ]; then
+            echo "ERROR: Unapproved Node.js version deviation (expected v26.13.1)."
+            exit 1
+          fi
+          if [ "${ACTUAL_NPM}" != "11.20.0" ]; then
+            echo "ERROR: Unapproved npm version deviation (expected 11.20.0; requires separate toolchain approval if changed)."
+            exit 1
+          fi
+          LOCK_SHA="$(sha256sum package-lock.json | awk '{print toupper($1)}')"
+          if [ "${LOCK_SHA}" != "E906EF5B03BD5A2DEBABC6656853701220D9AE1706628349D372C998A8EE55DA" ]; then
+            echo "ERROR: package-lock.json SHA-256 does not match approved baseline."
+            exit 1
+          fi
+          echo "OK: Exact Node v26.13.1, npm 11.20.0, and approved package-lock.json verified."
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Install dependencies cleanly from approved lockfile (no production env)
+        run: npm ci --ignore-scripts
+
+      - name: Run pre-build ESLint check (no production env)
+        run: npm run lint
+
+      - name: Run non-interactive in-repo Vitest suite and enforce exact 297/297 gate (no production env)
+        run: |
+          set +x
+          set -euo pipefail
+          if [ -z "${RUNNER_TEMP:-}" ] || [ ! -d "${RUNNER_TEMP}" ]; then
+            echo "ERROR: RUNNER_TEMP directory is unavailable; refusing to write test report inside workspace."
+            exit 1
+          fi
+          REPORT_PATH="${RUNNER_TEMP}/vitest-report.json"
+          trap 'rm -f "${REPORT_PATH}"' EXIT
+          rm -f "${REPORT_PATH}"
+          npm test -- --reporter=default --reporter=json --outputFile="${REPORT_PATH}"
+          REPORT_PATH="${REPORT_PATH}" node -e '
+            const fs = require("node:fs");
+            try {
+              const reportPath = process.env.REPORT_PATH;
+              if (!reportPath || !fs.existsSync(reportPath)) {
+                console.error("ERROR: Vitest JSON report file is missing in RUNNER_TEMP.");
+                process.exit(1);
+              }
+              const raw = fs.readFileSync(reportPath, "utf8");
+              let report;
+              try {
+                report = JSON.parse(raw);
+              } catch {
+                console.error("ERROR: Vitest JSON report parse failure.");
+                process.exit(1);
+              }
+              if (!report || typeof report !== "object" || Array.isArray(report)) {
+                console.error("ERROR: Vitest JSON root is not a valid object.");
+                process.exit(1);
+              }
+              const expectedFiles = 16;
+              const expectedTests = 297;
+              const failures = [];
+              if (report.success !== true) failures.push("success!=true");
+              if (!Array.isArray(report.testResults)) {
+                failures.push("testResults_not_array");
+              } else {
+                if (report.testResults.length !== expectedFiles) {
+                  failures.push(`testFiles=${report.testResults.length} (expected ${expectedFiles})`);
+                }
+                const fileIds = new Set();
+                let totalAssertions = 0;
+                let passedAssertions = 0;
+                let nonPassedAssertions = 0;
+                let duplicateFileIds = 0;
+                let duplicateTestIds = 0;
+                let invalidFileRecords = 0;
+                let missingAssertionArrays = 0;
+                let invalidAssertionRecords = 0;
+                for (let fi = 0; fi < report.testResults.length; fi += 1) {
+                  const tr = report.testResults[fi];
+                  if (!tr || typeof tr !== "object" || Array.isArray(tr)) {
+                    invalidFileRecords += 1;
+                    continue;
+                  }
+                  const rawName = typeof tr.name === "string" ? tr.name.trim() : "";
+                  if (!rawName) {
+                    invalidFileRecords += 1;
+                  } else {
+                    const normSlashes = rawName.replace(/\\/g, "/");
+                    const relMatch = normSlashes.match(/(?:^|\/)(tests\/.+)$/);
+                    const normFileId = relMatch ? relMatch[1] : normSlashes;
+                    if (fileIds.has(normFileId)) {
+                      duplicateFileIds += 1;
+                    } else {
+                      fileIds.add(normFileId);
+                    }
+                  }
+                  if (tr.status !== "passed") {
+                    invalidFileRecords += 1;
+                  }
+                  if (!Array.isArray(tr.assertionResults) || tr.assertionResults.length === 0) {
+                    missingAssertionArrays += 1;
+                    continue;
+                  }
+                  const testIdsInFile = new Set();
+                  for (let ai = 0; ai < tr.assertionResults.length; ai += 1) {
+                    const a = tr.assertionResults[ai];
+                    totalAssertions += 1;
+                    if (!a || typeof a !== "object" || Array.isArray(a)) {
+                      invalidAssertionRecords += 1;
+                      continue;
+                    }
+                    const fullName = typeof a.fullName === "string" ? a.fullName.trim().replace(/\s+/g, " ") : "";
+                    const title = typeof a.title === "string" ? a.title.trim().replace(/\s+/g, " ") : "";
+                    const ancestors = Array.isArray(a.ancestorTitles)
+                      ? a.ancestorTitles.map((s) => (typeof s === "string" ? s.trim().replace(/\s+/g, " ") : "")).filter(Boolean).join(" ")
+                      : "";
+                    const testId = fullName || (ancestors ? `${ancestors} ${title}`.trim() : title);
+                    if (!testId) {
+                      invalidAssertionRecords += 1;
+                    } else if (testIdsInFile.has(testId)) {
+                      duplicateTestIds += 1;
+                    } else {
+                      testIdsInFile.add(testId);
+                    }
+                    if (a.status === "passed") {
+                      passedAssertions += 1;
+                    } else {
+                      nonPassedAssertions += 1;
+                    }
+                  }
+                }
+                if (invalidFileRecords !== 0) failures.push(`invalidFileRecords=${invalidFileRecords}`);
+                if (duplicateFileIds !== 0) failures.push(`duplicateFileIds=${duplicateFileIds}`);
+                if (missingAssertionArrays !== 0) failures.push(`missingOrEmptyAssertionResults=${missingAssertionArrays}`);
+                if (invalidAssertionRecords !== 0) failures.push(`invalidAssertionRecords=${invalidAssertionRecords}`);
+                if (duplicateTestIds !== 0) failures.push(`duplicateTestIds=${duplicateTestIds}`);
+                if (totalAssertions !== expectedTests) failures.push(`detailTotalAssertions=${totalAssertions} (expected ${expectedTests})`);
+                if (passedAssertions !== expectedTests) failures.push(`detailPassedAssertions=${passedAssertions} (expected ${expectedTests})`);
+                if (nonPassedAssertions !== 0) failures.push(`detailNonPassedAssertions=${nonPassedAssertions}`);
+                if (report.numTotalTests !== totalAssertions) failures.push(`summaryVsDetailTotal=${report.numTotalTests}!=${totalAssertions}`);
+                if (report.numPassedTests !== passedAssertions) failures.push(`summaryVsDetailPassed=${report.numPassedTests}!=${passedAssertions}`);
+              }
+              if (!Number.isInteger(report.numTotalTests) || report.numTotalTests !== expectedTests) {
+                failures.push(`numTotalTests=${report.numTotalTests} (expected ${expectedTests})`);
+              }
+              if (!Number.isInteger(report.numPassedTests) || report.numPassedTests !== expectedTests) {
+                failures.push(`numPassedTests=${report.numPassedTests} (expected ${expectedTests})`);
+              }
+              if (!Number.isInteger(report.numFailedTests) || report.numFailedTests !== 0) {
+                failures.push(`numFailedTests=${report.numFailedTests}`);
+              }
+              if (!Number.isInteger(report.numPendingTests) || report.numPendingTests !== 0) {
+                failures.push(`numPendingTests=${report.numPendingTests}`);
+              }
+              if (!Number.isInteger(report.numTodoTests) || report.numTodoTests !== 0) {
+                failures.push(`numTodoTests=${report.numTodoTests}`);
+              }
+              if (!Number.isInteger(report.numFailedTestSuites) || report.numFailedTestSuites !== 0) {
+                failures.push(`numFailedTestSuites=${report.numFailedTestSuites}`);
+              }
+              if (!Number.isInteger(report.numPendingTestSuites) || report.numPendingTestSuites !== 0) {
+                failures.push(`numPendingTestSuites=${report.numPendingTestSuites}`);
+              }
+              if (
+                !Number.isInteger(report.numTotalTestSuites) ||
+                !Number.isInteger(report.numPassedTestSuites) ||
+                report.numTotalTestSuites < expectedFiles ||
+                report.numPassedTestSuites !== report.numTotalTestSuites
+              ) {
+                failures.push(`suites=${report.numPassedTestSuites}/${report.numTotalTestSuites}`);
+              }
+              if (failures.length > 0) {
+                console.error("ERROR: Vitest exact-structure/zero-skip gate failed:", failures.join(", "));
+                process.exit(1);
+              }
+              console.log(`OK: Exact Vitest gate passed (${expectedFiles} unique files, ${expectedTests}/${expectedTests} unique passed assertions, 0 failed/skipped/pending/todo/abnormal).`);
+            } catch {
+              console.error("ERROR: Unexpected Vitest JSON gate validation failure.");
+              process.exit(1);
+            }
+          '
+
+      - name: Validate public Supabase client environment variables (zero value output)
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          node -e '
+            const url = process.env.VITE_SUPABASE_URL || "";
+            const key = process.env.VITE_SUPABASE_PUBLISHABLE_KEY || "";
+            if (!url || !key) {
+              console.error("ERROR: Required VITE_SUPABASE_* repository variables are missing.");
+              process.exit(1);
+            }
+            if (/(example\.invalid|test\.invalid|localhost|127\.0\.0\.1|dummy|placeholder)/i.test(url)) {
+              console.error("ERROR: Dummy or local URL is prohibited for production deployment build.");
+              process.exit(1);
+            }
+            if (!/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(url)) {
+              console.error("ERROR: VITE_SUPABASE_URL does not match expected HTTPS Supabase endpoint format.");
+              process.exit(1);
+            }
+            if (/(sb_secret_|service_role|^eyJ|dummy|placeholder|invalid|^test$)/i.test(key)) {
+              console.error("ERROR: Prohibited privileged, JWT, or placeholder key type detected.");
+              process.exit(1);
+            }
+            if (!/^sb_publishable_[A-Za-z0-9_-]{16,}$/.test(key)) {
+              console.error("ERROR: VITE_SUPABASE_PUBLISHABLE_KEY does not match expected public publishable key format.");
+              process.exit(1);
+            }
+            console.log("OK: Public client environment variable format checks passed (values never printed).");
+          '
+
+      - name: Build production static bundle with GitHub Pages base path
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          npm run build
+
+      - name: Validate built dist artifact using fail-closed zero-echo validator
+        run: |
+          set +x
+          set -euo pipefail
+          node scripts/validate-deploy-artifact.mjs --dist ./dist --base /supabase-customer-app/
+
+      - name: Upload validated dist artifact for GitHub Pages
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: './dist'
+
+  deploy:
+    name: Deploy V4.0 Artifact to GitHub Pages
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
